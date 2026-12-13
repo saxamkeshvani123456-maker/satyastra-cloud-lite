@@ -13,6 +13,7 @@ import wave
 import requests
 
 from cloud_lite_app import app
+from fact_checker import FactCheckError, _get_clients, _keep_tavily_http_status, search_evidence
 from url_input import extract_article
 from web_security import RENDER_ORIGIN, RENDER_SERVICE_ID, WebPolicy
 
@@ -87,6 +88,34 @@ class CloudLiteSmoke(unittest.TestCase):
     def test_sutra_blocks_loopback(self):
         _, _, error = extract_article("http://127.0.0.1/private")
         self.assertIsNotNone(error)
+
+    @patch.dict(os.environ, {"SEARCH_RETRIES": "0"})
+    def test_tavily_http_errors_keep_status_without_exposing_the_response(self):
+        for status, kind in [(400, "search_request"), (401, "search_access"),
+                             (403, "search_access"), (429, "search_limit"),
+                             (432, "search_limit"), (503, "search_unavailable")]:
+            with self.subTest(status=status):
+                response = requests.Response()
+                response.status_code = status
+                response.url = "https://api.tavily.com/search"
+                response.reason = "do not expose this diagnostic"
+                response.headers["Retry-After"] = "3"
+                tavily = Mock()
+                tavily.search.side_effect = lambda **_: _keep_tavily_http_status(response)
+                with self.assertRaises(FactCheckError) as error:
+                    search_evidence(tavily, CLAIM)
+                self.assertEqual(error.exception.kind, kind)
+                self.assertIn(f"HTTP {status}", error.exception.diagnostic)
+                self.assertNotIn(response.reason, error.exception.diagnostic)
+
+    @patch("fact_checker.genai.Client")
+    @patch.dict(os.environ, {"GEMINI_API_KEY": "fixture", "TAVILY_API_KEY": " tvly-fixture\r\n"})
+    def test_tavily_strips_surrounding_whitespace_from_render_key(self, _gemini):
+        _, tavily = _get_clients()
+        with tavily:
+            request = requests.Request("POST", "https://api.tavily.com/search")
+            prepared = tavily.session.prepare_request(request)
+            self.assertEqual(prepared.headers["Authorization"], "Bearer tvly-fixture")
 
     def test_cross_origin_post_rejected(self):
         result = self.client.post("/api/verify", headers={"X-Satyastra": "1", "Sec-Fetch-Site": "cross-site"})
