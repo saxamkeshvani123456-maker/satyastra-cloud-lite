@@ -5,8 +5,10 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
-    autoDeployTrigger: "off"
+    autoDeployTrigger: commit
     envVars:
+      - key: PUBLIC_ORIGINS
+        value: https://satyastra-cloud-lite.onrender.com
       - key: GROQ_API_KEY
         sync: false
       - key: GEMINI_API_KEY

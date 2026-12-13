@@ -14,6 +14,7 @@ import requests
 
 from cloud_lite_app import app
 from url_input import extract_article
+from web_security import RENDER_ORIGIN, WebPolicy
 
 ASSETS = Path("/app/frontend/dist/assets")
 CLAIM = "The Moon orbits Earth."
@@ -90,6 +91,35 @@ class CloudLiteSmoke(unittest.TestCase):
     def test_cross_origin_post_rejected(self):
         result = self.client.post("/api/verify", headers={"X-Satyastra": "1", "Sec-Fetch-Site": "cross-site"})
         self.assertEqual(result.status_code, 403)
+
+    def test_render_free_ingress_uses_only_the_edge_client_and_https(self):
+        with patch.dict(os.environ, {
+            "PUBLIC_ORIGINS": RENDER_ORIGIN, "RENDER": "true",
+            "RENDER_SERVICE_TYPE": "web", "RENDER_CPU_COUNT": "0.1",
+            "RENDER_EXTERNAL_URL": RENDER_ORIGIN,
+        }):
+            policy = WebPolicy()
+            with patch.dict(os.environ, {"RENDER_CPU_COUNT": "0.5"}):
+                other_plan = WebPolicy()
+        headers = {"CF-Connecting-IP": "192.0.2.2", "X-Forwarded-Proto": "https",
+                   "X-Forwarded-For": "192.0.2.3", "X-Forwarded-Host": "spoof.example"}
+        base = RENDER_ORIGIN.replace("https:", "http:")
+        with app.test_request_context("/", base_url=base, headers=headers):
+            self.assertEqual(policy.client(), ("192.0.2.2", True))
+            self.assertIsNone(policy.admit())
+            self.assertEqual(other_plan.admit()[1], 403)
+        for untrusted_headers, host in (
+            ({**headers, "CF-Connecting-IP": "192.0.2.2, 192.0.2.3"}, base),
+            ({**headers, "X-Forwarded-Proto": "http"}, base),
+            ({"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.3"}, base),
+            (headers, "http://spoof.example"),
+        ):
+            with app.test_request_context("/", base_url=host, headers=untrusted_headers):
+                self.assertEqual(policy.admit()[1], 403)
+        with app.test_request_context("/api/verify", method="POST", base_url=base, headers={
+            **headers, "Origin": "https://spoof.example", "X-Satyastra": "1",
+        }):
+            self.assertEqual(policy.admit()[1], 403)
 
     @patch("audio_input.requests.post")
     def test_shruti_decodes_real_recording_and_preserves_transcript(self, post):

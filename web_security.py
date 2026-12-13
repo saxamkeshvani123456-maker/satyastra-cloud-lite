@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from flask import request
 
 LOCAL = {"localhost", "127.0.0.1", "::1"}
+RENDER_ORIGIN = "https://satyastra-cloud-lite.onrender.com"
 
 
 def setting(key, default, maximum):
@@ -76,12 +77,28 @@ class WebPolicy:
         self.proxies = [ip_network(s.strip()) for s in os.getenv("TRUSTED_PROXY_CIDRS", "").split(",") if s.strip()]
         if any(network.prefixlen == 0 for network in self.proxies):
             raise ValueError("Do not trust all proxies.")
+        # The Render Free web port is reachable only through Render's public ingress.
+        self.render_free_ingress = (
+            os.getenv("RENDER") == "true"
+            and os.getenv("RENDER_SERVICE_TYPE") == "web"
+            and os.getenv("RENDER_CPU_COUNT") == "0.1"
+            and os.getenv("RENDER_EXTERNAL_URL") == RENDER_ORIGIN
+            and self.origins == {RENDER_ORIGIN}
+        )
         self.budget = RequestBudget(setting("CHECKS_PER_MINUTE", 60, 600),
                                     setting("TOTAL_CHECKS_PER_MINUTE", 120, 6000))
 
     def client(self):
         peer = ip_address(request.remote_addr or "127.0.0.1")
         secure = request.is_secure
+        if self.render_free_ingress:
+            # Cloudflare overwrites this single-address header at Render's edge.
+            try:
+                visitor = ip_address(request.headers.get("CF-Connecting-IP", ""))
+            except ValueError:
+                return str(peer), False
+            secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            return str(visitor), secure
         if any(peer in network for network in self.proxies):
             # Exactly one trusted reverse proxy must overwrite both headers.
             secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https"
