@@ -13,6 +13,7 @@ from flask import request
 
 LOCAL = {"localhost", "127.0.0.1", "::1"}
 RENDER_ORIGIN = "https://satyastra-cloud-lite.onrender.com"
+RENDER_SERVICE_ID = "srv-dcfatt0473hc73a1v17g"
 
 
 def setting(key, default, maximum):
@@ -81,7 +82,7 @@ class WebPolicy:
         self.render_free_ingress = (
             os.getenv("RENDER") == "true"
             and os.getenv("RENDER_SERVICE_TYPE") == "web"
-            and os.getenv("RENDER_CPU_COUNT") == "0.1"
+            and os.getenv("RENDER_SERVICE_ID") == RENDER_SERVICE_ID
             and os.getenv("RENDER_EXTERNAL_URL") == RENDER_ORIGIN
             and self.origins == {RENDER_ORIGIN}
         )

@@ -14,7 +14,7 @@ import requests
 
 from cloud_lite_app import app
 from url_input import extract_article
-from web_security import RENDER_ORIGIN, WebPolicy
+from web_security import RENDER_ORIGIN, RENDER_SERVICE_ID, WebPolicy
 
 ASSETS = Path("/app/frontend/dist/assets")
 CLAIM = "The Moon orbits Earth."
@@ -95,19 +95,19 @@ class CloudLiteSmoke(unittest.TestCase):
     def test_render_free_ingress_uses_only_the_edge_client_and_https(self):
         with patch.dict(os.environ, {
             "PUBLIC_ORIGINS": RENDER_ORIGIN, "RENDER": "true",
-            "RENDER_SERVICE_TYPE": "web", "RENDER_CPU_COUNT": "0.1",
+            "RENDER_SERVICE_TYPE": "web", "RENDER_SERVICE_ID": RENDER_SERVICE_ID,
             "RENDER_EXTERNAL_URL": RENDER_ORIGIN,
         }):
             policy = WebPolicy()
-            with patch.dict(os.environ, {"RENDER_CPU_COUNT": "0.5"}):
-                other_plan = WebPolicy()
+            with patch.dict(os.environ, {"RENDER_SERVICE_ID": "srv-different"}):
+                other_service = WebPolicy()
         headers = {"CF-Connecting-IP": "192.0.2.2", "X-Forwarded-Proto": "https",
                    "X-Forwarded-For": "192.0.2.3", "X-Forwarded-Host": "spoof.example"}
         base = RENDER_ORIGIN.replace("https:", "http:")
         with app.test_request_context("/", base_url=base, headers=headers):
             self.assertEqual(policy.client(), ("192.0.2.2", True))
             self.assertIsNone(policy.admit())
-            self.assertEqual(other_plan.admit()[1], 403)
+            self.assertEqual(other_service.admit()[1], 403)
         for untrusted_headers, host in (
             ({**headers, "CF-Connecting-IP": "192.0.2.2, 192.0.2.3"}, base),
             ({**headers, "X-Forwarded-Proto": "http"}, base),
