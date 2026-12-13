@@ -1,0 +1,155 @@
+"""Exercise the cloud-lite image without any external provider calls."""
+
+from io import BytesIO
+import importlib.util
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+import requests
+
+from cloud_lite_app import app
+from url_input import extract_article
+
+ASSETS = Path("/app/frontend/dist/assets")
+CLAIM = "The Moon orbits Earth."
+CGROUP = Path("/sys/fs/cgroup")
+
+
+@patch.dict(os.environ, {"GROQ_API_KEY": "fixture-key"})
+class CloudLiteSmoke(unittest.TestCase):
+    def setUp(self):
+        self.client = app.test_client()
+
+    def post(self, tool, mode="scam", **data):
+        return self.client.post("/api/verify", headers={"X-Satyastra": "1"},
+                                data={"tool": tool, "mode": mode, **data})
+
+    def attachment(self, name):
+        asset = next(ASSETS.glob(name))
+        return BytesIO(asset.read_bytes()), asset.name
+
+    def test_frontend_and_dependency_boundary(self):
+        self.assertEqual(self.client.get("/health").json, {"status": "ok"})
+        self.assertEqual(self.client.get("/").status_code, 200)
+        for package in ("torch", "whisper", "transformers"):
+            self.assertIsNone(importlib.util.find_spec(package), package)
+        self.assertTrue(any("Audio is sent to Groq" in f.read_text()
+                            for f in ASSETS.glob("*.js")))
+        self.assertEqual((CGROUP / "memory.max").read_text().strip(), "512000000")
+        self.assertEqual((CGROUP / "memory.swap.max").read_text().strip(), "0")
+
+    @patch("fact_checker._get_clients")
+    def test_vachan_combined_keeps_gemini_and_tavily(self, clients):
+        gemini, tavily = Mock(), Mock()
+        clients.return_value = gemini, tavily
+        gemini.models.generate_content.side_effect = [SimpleNamespace(text=json.dumps(payload)) for payload in (
+            {"claims": [{"claim": CLAIM}]},
+            {"verdict": "Supported", "confidence": "medium", "explanation": CLAIM,
+             "citations": [{"id": "E001", "stance": "supports", "quote": CLAIM}]},
+        )]
+        tavily.search.return_value = {"results": [{"title": "Astronomy", "url": "https://example.org/moon",
+                                                   "content": CLAIM}]}
+        result = self.post("vachan", "combined", value=CLAIM)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json["claims"][0]["evidence"][0]["excerpt"], CLAIM)
+        self.assertIsNotNone(result.json["scam"])
+        self.assertGreater(tavily.search.call_count, 0)
+
+    def test_drishti_real_ocr(self):
+        result = self.post("drishti", file=self.attachment("drishti-example-*.png"))
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.json["extractedText"].strip())
+
+    def test_granth_real_pdf(self):
+        result = self.post("granth", file=self.attachment("granth-example-*.pdf"))
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("Apollo", result.json["extractedText"])
+
+    @patch("url_input._download_html")
+    @patch("fact_checker._get_clients")
+    def test_sutra_parses_article(self, clients, download):
+        html = "<html><head><title>Earth science</title></head><body><article><h1>Earth science</h1>"
+        html += "<p>The Moon orbits Earth. The Moon reflects sunlight and its orbit brings changing phases.</p>" * 12
+        download.return_value = (html + "</article></body></html>", "https://example.org/moon")
+        gemini, tavily = Mock(), Mock()
+        clients.return_value = gemini, tavily
+        gemini.models.generate_content.return_value = SimpleNamespace(text='{"claims": []}')
+        result = self.post("sutra", "fact", value="https://example.org/moon")
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertIn(CLAIM, result.json["article"]["content"])
+
+    def test_sutra_blocks_loopback(self):
+        _, _, error = extract_article("http://127.0.0.1/private")
+        self.assertIsNotNone(error)
+
+    def test_cross_origin_post_rejected(self):
+        result = self.client.post("/api/verify", headers={"X-Satyastra": "1", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(result.status_code, 403)
+
+    @patch("audio_input.requests.post")
+    def test_shruti_decodes_real_recording_and_preserves_transcript(self, post):
+        transcript = "Humans first landed on the Moon in 1960."
+
+        def transcribe(url, *, headers, files, data, timeout, allow_redirects):
+            self.assertEqual(url, "https://api.groq.com/openai/v1/audio/transcriptions")
+            self.assertEqual(headers["Authorization"], "Bearer fixture-key")
+            self.assertEqual((data["model"], data["language"]), ("whisper-large-v3", "hi"))
+            self.assertFalse(allow_redirects)
+            with wave.open(files["file"][1], "rb") as submitted:
+                self.assertEqual((submitted.getframerate(), submitted.getnchannels()), (16000, 1))
+                self.assertGreater(submitted.getnframes(), 0)
+            return Mock(status_code=200, json=lambda: {"text": transcript})
+
+        post.side_effect = transcribe
+        result = self.post("shruti", language="hi", file=self.attachment("shruti-example-*.wav"))
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(result.json["transcript"], transcript)
+        post.assert_called_once()
+
+    @patch("audio_input.requests.post")
+    def test_shruti_rate_limit_without_retry_or_leaked_diagnostics(self, post):
+        post.return_value = Mock(status_code=429, headers={"Retry-After": "42"}, text="fixture-key")
+        result = self.post("shruti", file=self.attachment("shruti-example-*.wav"))
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(result.headers["Retry-After"], "42")
+        self.assertNotIn("fixture-key", result.text)
+        post.assert_called_once()
+
+    @patch("audio_input.requests.post", side_effect=requests.Timeout("fixture-key"))
+    def test_shruti_handles_provider_timeout(self, post):
+        result = self.post("shruti", file=self.attachment("shruti-example-*.wav"))
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("fixture-key", result.text)
+
+    @patch("audio_input.requests.post")
+    def test_shruti_without_an_api_key_cannot_send_audio(self, post):
+        with patch.dict(os.environ, {"GROQ_API_KEY": ""}):
+            result = self.post("shruti", file=self.attachment("shruti-example-*.wav"))
+        self.assertEqual(result.status_code, 503)
+        post.assert_not_called()
+
+    @patch("audio_input.requests.post")
+    def test_shruti_validates_before_upload(self, post):
+        invalid = self.post("shruti", file=(BytesIO(b"not wav"), "bad.wav"))
+        self.assertEqual(invalid.status_code, 400)
+        clip = BytesIO()
+        with wave.open(clip, "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(2 * 8000 * 181))
+        clip.seek(0)
+        long = self.post("shruti", file=(clip, "long.wav"))
+        self.assertEqual(long.status_code, 400)
+        post.assert_not_called()
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CloudLiteSmoke)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    print("cgroup peak bytes:", (CGROUP / "memory.peak").read_text().strip(), flush=True)
+    print((CGROUP / "memory.events").read_text(), end="", flush=True)
+    raise SystemExit(0 if result.wasSuccessful() else 1)
