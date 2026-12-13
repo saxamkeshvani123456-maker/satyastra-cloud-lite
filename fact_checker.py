@@ -1,6 +1,7 @@
 """Evidence-first fact checking using Gemini and Tavily."""
 
 import json
+import logging
 import os
 import re
 import time
@@ -27,12 +28,19 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from tavily import TavilyClient
+from requests import Session
 from reporting import render_markdown as render_markdown, save_report as save_report
 from scam_checker import URL
 
 load_dotenv()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 MAX_CLAIMS, RESULTS_PER_CLAIM, MAX_EVIDENCE_CHARS = 10, 5, 1800
+logger = logging.getLogger(__name__)
+
+
+def _keep_tavily_http_status(response, *args, **kwargs):
+    # The SDK's typed errors can discard the originating response and Retry-After.
+    response.raise_for_status()
 
 
 class FactCheckError(RuntimeError):
@@ -52,13 +60,16 @@ class FactCheckError(RuntimeError):
         "search_access": "Tavily rejected access. Check the server's search configuration.",
         "search_limit": "Tavily rate limit or quota reached. Check quota before retrying.",
         "search_timeout": "Tavily evidence search timed out. Try Quick Check or retry later.",
+        "search_request": "Tavily rejected the evidence search request.",
         "search_unavailable": "Tavily evidence search unavailable. Retry later if you need more evidence.",
         "search_invalid": "Tavily returned an invalid evidence response.",
     }
 
-    def __init__(self, message="", *, kind="provider"):
+    def __init__(self, message="", *, kind="provider", detail=""):
         self.kind = kind if kind in self.reasons else "provider"
         self.diagnostic = self.reasons[self.kind]
+        if detail:
+            self.diagnostic += f" ({detail})"
         super().__init__(message or self.diagnostic)
 
 
@@ -74,9 +85,12 @@ def setting(name: str, default: int, low: int, high: int) -> int:
 
 
 def _get_clients():
-    gkey, tkey = os.getenv("GEMINI_API_KEY"), os.getenv("TAVILY_API_KEY")
+    gkey = os.getenv("GEMINI_API_KEY")
+    tkey = os.getenv("TAVILY_API_KEY", "").strip()
     if not gkey or not tkey:
         raise FactCheckError(kind="missing_keys")
+    session = Session()
+    session.hooks["response"].append(_keep_tavily_http_status)
     return (
         genai.Client(
             api_key=gkey,
@@ -85,7 +99,7 @@ def _get_clients():
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         ),
-        TavilyClient(api_key=tkey),
+        TavilyClient(api_key=tkey, session=session),
     )
 
 
@@ -297,19 +311,24 @@ def search_evidence(tavily, claim, *, query=None, current_on=None, raw=False, de
         except Exception as exc:
             code = provider_status(exc)
             message = (type(exc).__name__ + " " + str(exc)).lower()
-            if code in (401, 403, 432, 433) or "invalidapikey" in message or "forbiddenerror" in message:
-                raise FactCheckError(kind="search_access") from None
-            if code == 429 or re.search("429|rate.limit|usagelimit", message):
+            if code in (402, 429, 432, 433) or re.search("429|rate.limit|usagelimit", message):
                 kind = "search_limit"
+            elif code in (401, 403) or re.search("invalidapikey|forbiddenerror|invalidheader", message):
+                kind = "search_access"
             elif code in (408, 504) or re.search("timeout|timed out", message):
                 kind = "search_timeout"
+            elif code in (400, 422) or "badrequesterror" in message:
+                kind = "search_request"
             else:
                 kind = "search_unavailable"
-            transient = (kind != "search_unavailable" or code in (500, 502, 503)
-                         or re.search("503|temporarily", message))
+            exception = type(exc).__name__
+            detail = f"HTTP {code}" if code else f"No HTTP response: {exception}"
+            logger.warning("Tavily search failed: %s, %s, %s", kind, detail, exception)
+            transient = (kind == "search_timeout" or code == 429 or code in (500, 502, 503)
+                         or (kind == "search_limit" and code is None))
             delay = retry_delay(exc, 2**attempt, deadline) if transient and attempt < retries else None
             if delay is None or (kind == "search_limit" and quota_exhausted(message)):
-                raise FactCheckError(kind=kind) from None
+                raise FactCheckError(kind=kind, detail=detail) from None
             time.sleep(delay)
 
     candidates = []
@@ -563,9 +582,11 @@ def _fetch(tavily, item, query, today, deadline):
             deadline=deadline,
         )
     except FactCheckError as error:
-        rows, issue = None, error.kind
-    except Exception:
-        rows, issue = None, "search_unavailable"
+        rows, issue = None, error
+    except Exception as exc:
+        exception = type(exc).__name__
+        logger.warning("Tavily evidence processing failed: %s", exception)
+        rows, issue = None, FactCheckError(kind="search_unavailable", detail=exception)
     return rows, api_calls.get() - before, issue
 
 
@@ -712,7 +733,7 @@ def fact_check(text: str, input_metadata: dict | None = None, *, scam_assessment
             found, issue = cache[item["search_queries"][phase]]
             if issue:
                 search_issues[key] = issue
-                warnings.setdefault(key, []).append(FactCheckError.reasons[issue])
+                warnings.setdefault(key, []).append(issue.diagnostic)
                 continue
             if found - keys[key]:
                 changed.add(key)
@@ -787,9 +808,9 @@ def fact_check(text: str, input_metadata: dict | None = None, *, scam_assessment
         assessment = assessments[key]
         if key in search_issues and key not in issues and assessment["verdict"] == "Insufficient Evidence":
             issue = search_issues[key]
-            issues[key] = issue
+            issues[key] = issue.kind
             if not any(not original_context(row) for row in passages[key]):
-                assessment["explanation"] = "Evidence search incomplete. " + FactCheckError.reasons[issue]
+                assessment["explanation"] = "Evidence search incomplete. " + issue.diagnostic
         assessment["limitations"].extend(warnings.get(key, []))
         if re.search(r"\b(?:link|url|website)\b|लिंक", item["original_claim"], re.I) and not URL.search(
             text
