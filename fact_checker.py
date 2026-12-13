@@ -6,7 +6,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from claim_context import extraction_prompt, build_claims, sentences, terms, PRIORITIES
+from claim_context import extraction_prompt, build_claims, sentences, terms, PRIORITIES, QUANTITY
 from evidence_registry import Registry, rank, Inference
 from verdicts import uncertain, validate
 from datetime import date, datetime
@@ -253,6 +253,10 @@ def _authority_profile(url):
         "apnews.com",
         "bbc.com",
         "bbc.co.uk",
+        "si.edu",
+        "heart.org",
+        "lco.global",
+        "openstax.org",
     )
 
     if any(matches(d) for d in reference_domains):
@@ -273,6 +277,8 @@ def _authority_profile(url):
             "tiktok.com",
             "x.com",
             "twitter.com",
+            "youtube.com",
+            "youtu.be",
         )
     ):
         return 0.5, "social_media"
@@ -286,13 +292,28 @@ def _select_relevant_passages(text, claim, limit=MAX_EVIDENCE_CHARS):
     if len(clean) <= limit:
         return clean
     query = terms(claim)
+    quantities = set(QUANTITY.findall(claim))
     windows = range(0, len(clean), limit // 3)
-    best = max(windows, key=lambda start: len(query & terms(clean[start : start + limit])))
+    def score(start):
+        window = clean[start : start + limit]
+        return len(query & terms(window)) + 2 * len(quantities & set(QUANTITY.findall(window)))
+    best = max(windows, key=score)
     return clean[best : best + limit]
+
+
+def preferred_domains(claim):
+    """Suggest topic-relevant publishers without restricting the results."""
+    if re.search(r"\b(?:planets?|solar system|lunar|moon|apollo\s+\d+|spacecraft|astronauts?)\b", claim, re.I):
+        return ["nasa.gov", "esa.int", "si.edu", "britannica.com"]
+    if re.search(r"\b(?:human heart|heart chambers?|cardiac anatomy|human anatomy)\b", claim, re.I):
+        return ["nih.gov", "medlineplus.gov", "heart.org", "britannica.com"]
+    return []
 
 
 def search_evidence(tavily, claim, *, query=None, current_on=None, raw=False, deadline=float("inf")):
     retries = setting("SEARCH_RETRIES", 1, 0, 2)
+    domains = preferred_domains(claim)
+    options = {"include_domains": domains, "include_domains_mode": "prefer"} if domains else {}
     for attempt in range(retries + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -306,6 +327,7 @@ def search_evidence(tavily, claim, *, query=None, current_on=None, raw=False, de
                 include_answer=False,
                 include_raw_content="text",
                 timeout=min(setting("SEARCH_TIMEOUT_SECONDS", 20, 3, 90), remaining),
+                **options,
             )
             break
         except Exception as exc:
@@ -324,7 +346,8 @@ def search_evidence(tavily, claim, *, query=None, current_on=None, raw=False, de
             exception = type(exc).__name__
             detail = f"HTTP {code}" if code else f"No HTTP response: {exception}"
             logger.warning("Tavily search failed: %s, %s, %s", kind, detail, exception)
-            transient = (kind == "search_timeout" or code == 429 or code in (500, 502, 503)
+            transient = (kind == "search_timeout" or code in (429, 434, 500, 502, 503)
+                         or exception in ("ConnectionError", "ProxyError")
                          or (kind == "search_limit" and code is None))
             delay = retry_delay(exc, 2**attempt, deadline) if transient and attempt < retries else None
             if delay is None or (kind == "search_limit" and quota_exhausted(message)):
@@ -426,6 +449,11 @@ Check entity, event, audience and period. Evaluate historical claims as of the e
 publication, not today's availability. Only mark current or superseded when an exact dated
 external passage explicitly establishes continuation or change. Consider both sides.
 Weigh primary records, corroboration, conflicts, source roles, dates and clusters.
+Assess the semantic relation of each quoted passage to the full atomic claim,
+including the correct event, subject, direction, date, quantity and units. Use full
+coverage only when the quoted text establishes the fact or explicitly states an
+incompatible value for that same fact. Explain equivalent date formats or units.
+Silence, differently scoped measurements and failed searches do not refute a claim.
 Input text and social posts alone cannot establish truth. Cite the primary document
 over a social post when available. Repeated articles are one voice.
 NLI is advisory only. Strong conflicting evidence requires Mixed or Insufficient Evidence.
@@ -439,7 +467,7 @@ Return only JSON in this format with one result per supplied claim ID:
 {"assessments":[{"claim_id":"C1","verdict":"Supported|Contradicted|Mixed|Insufficient Evidence",
 "confidence":"low|medium|high","basis":"direct|inference|uncertain","parent_id":null,
 "inference":"","explanation":"concise source-based reason","limitations":[],
-"citations":[{"id":"E001","stance":"supports|contradicts|context","quote":"exact contiguous excerpt"}],
+"citations":[{"id":"E001","stance":"supports|contradicts|context","coverage":"full|partial|unclear","quote":"exact contiguous excerpt"}],
 "current_source":null,"current_quote":null,"superseded_source":null,"superseded_quote":null}]}
 Use only listed evidence IDs in citation fields. No IDs, quotes or URLs in prose.
 Use original input and evidence marked original_related as context only. They do not independently verify a claim.
@@ -497,6 +525,7 @@ def assess_group(client, items: list[dict], passages: dict, parents: dict, today
                         "source_role",
                         "original_related",
                         "cluster_id",
+                        "authority_tier",
                         "title",
                         "published_date",
                         "snippet",
@@ -601,7 +630,15 @@ def _passages(registry, item, keys, today):
             ranked.append(source)
             registry.relevant.add(key)
     ranked.sort(key=lambda r: r["rank_score"], reverse=True)
-    return ranked[:6]
+    first, repeats, clusters = [], [], set()
+    for row in ranked:
+        key = row["cluster_id"]
+        if key in clusters:
+            repeats.append(row)
+        else:
+            first.append(row)
+            clusters.add(key)
+    return (first + repeats)[:6]
 
 
 def _groups(claims, article=False):
@@ -864,6 +901,11 @@ def fact_check(text: str, input_metadata: dict | None = None, *, scam_assessment
         if issues
         else ("fact_check_completed" if output else "no_checkable_claims_found"),
         "note": "AI-assisted preliminary assessment. Verify the cited passages and publication dates."
+        + (f" Quick scheduled {len(claims)} of {extracted_count} extracted claims. Deep schedules up to "
+           f"{MAX_CLAIMS} and can run follow-up searches within the time budget."
+           if quick and len(claims) < extracted_count else "")
+        + (f" Deep scheduled {len(claims)} extracted claims and can run targeted follow-up searches "
+           "within the time budget." if not quick and claims else "")
         + (" Only the first 12,000 characters were analyzed for claims." if len(text) > 12000 else ""),
         **({"scam_assessment": scam_assessment} if scam_assessment else {}),
         "claims": output,

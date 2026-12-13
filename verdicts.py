@@ -2,11 +2,12 @@
 
 from datetime import date
 import re
-from claim_context import terms
-from evidence_context import historical_context, original_context
+from claim_context import QUANTITY, terms
+from evidence_context import historical_context, is_time_sensitive, original_context, recent
 
 VERDICTS = ("Supported", "Contradicted", "Mixed", "Insufficient Evidence")
 REFERENCE_ID = re.compile(r"\b(?:(?i:[ESF]\d+)|ORIGINAL)\b")
+MISSING_EVIDENCE = re.compile(r"\b(?:no|insufficient|inconclusive|limited) evidence\b", re.I)
 QUOTES = re.compile(r'["“]([^"”]+)["”]')
 NEGATION = re.compile(
     r"\b(?:no|not|never|false|fake|fraudulent|denied|denies|untrue|myth|hoax|discontinued|nahi)\b|नहीं|झूठा|फर्जी",
@@ -50,6 +51,34 @@ def action_words(text: str) -> set[str]:
     }
 
 
+def evidence_confidence(verdict, basis, checks, available, item):
+    """Assign confidence from verified passages and publisher independence."""
+    if verdict not in ("Supported", "Contradicted") or basis != "direct":
+        return "low"
+    claim_terms = terms(item["contextualized_claim"])
+    decisive = [c for c in checks if c["stance"] != "context"
+                and len(terms(c["quote"]) & claim_terms) >= min(2, len(claim_terms))]
+    full = [available[c["id"]] for c in decisive if c["coverage"] == "full"]
+    if is_time_sensitive(item) and item.get("time_scope") != "historical":
+        full = [r for r in full if recent(r.get("published_date"), date.today())]
+    strong = {r["cluster_id"] for r in full if r["authority_score"] >= 3.5}
+    corroborating = {r["cluster_id"] for r in full if r["authority_score"] >= 2}
+    quantities = set(QUANTITY.findall(item["original_claim"]))
+    quoted_quantities = set(QUANTITY.findall(" ".join(c["quote"] for c in checks if c["stance"] != "context")))
+    numeric_agreement = not quantities or (verdict == "Supported" and quantities <= quoted_quantities)
+    if len(strong) >= 2 and any(r["authority_score"] >= 4 for r in full) and numeric_agreement:
+        return "high"
+    if strong or len(corroborating) >= 2:
+        return "medium"
+    if not is_time_sensitive(item) and not quantities and any(
+        c["coverage"] is None and available[c["id"]]["authority_score"] >= 3.5
+        and len(terms(c["quote"]) & claim_terms) >= min(3, len(claim_terms))
+        for c in decisive
+    ):
+        return "medium"
+    return "low"
+
+
 def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dict:
     """Require exact supporting passages, valid directions and locally checkable grounding."""
     if not isinstance(data, dict) or data.get("verdict") not in VERDICTS:
@@ -73,6 +102,9 @@ def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dic
         key = check.get("id")
         quote = check.get("quote")
         stance = check.get("stance")
+        coverage = check.get("coverage")
+        if coverage not in ("full", "partial", "unclear", None):
+            raise ValueError("Invalid citation coverage")
         if (
             not isinstance(key, str)
             or key not in available
@@ -89,7 +121,8 @@ def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dic
             claim_years = set(re.findall(r"\b(?:19|20)\d{2}\b", item["contextualized_claim"]))
             quoted_years = set(re.findall(r"\b(?:19|20)\d{2}\b", quote))
             if claim_years and quoted_years and not claim_years & quoted_years:
-                raise ValueError("Quote evidence about the historical period in question")
+                if stance != "contradicts" or coverage != "full":
+                    raise ValueError("Quote evidence about the historical period in question")
         if not terms(quote) & terms(item["contextualized_claim"]) and row.get("nli") not in (
             "entailment",
             "contradiction",
@@ -111,14 +144,22 @@ def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dic
             and normalize(item["original_claim"]).casefold() == normalize(quote).casefold()
         ):
             raise ValueError("Quoted repetition is not a contradiction")
-        context_only = original_context(row) or row["authority_tier"] == "social_media"
+        missing_evidence = (
+            stance == "contradicts" and MISSING_EVIDENCE.search(quote)
+            and "evidence" not in terms(item["original_claim"])
+            and not re.search(r"\b(?:failed|ruled out|did not|does not|cannot)\b", quote, re.I)
+        )
+        context_only = original_context(row) or row["authority_tier"] == "social_media" or missing_evidence
         if not context_only and row.get("nli") == {"supports": "contradiction", "contradicts": "entailment"}.get(stance, "none"):
             nli_conflicts.append(key)
         if key not in ids:
             ids.append(key)
         excerpts.append(normalize(quote))
         directions.add(stance)
-        verified_checks.append({"id": key, "stance": "context" if context_only else stance, "quote": quote})
+        verified_checks.append({
+            "id": key, "stance": "context" if context_only or coverage in ("partial", "unclear") else stance,
+            "quote": quote, "coverage": coverage,
+        })
 
     for field in ("superseded_source", "current_source"):
         if data.get(field) and data[field] not in ids:
@@ -135,7 +176,7 @@ def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dic
         if not required[verdict] <= directions:
             raise ValueError("Verdict and citation stances disagree")
         if not required[verdict] <= {c["stance"] for c in verified_checks}:
-            reason = "Independent evidence did not establish the proposed verdict. The original material and related copies are context only."
+            reason = "The cited passages did not establish the complete claim. Context and related copies are insufficient."
             return {**uncertain(reason), "citations": ids, "citation_checks": verified_checks}
         if basis == "inference":
             shared_candidates = {c["id"] for c in verified_checks if c["stance"] != "context"}
@@ -234,21 +275,9 @@ def validate(data: dict, item: dict, evidence: list[dict], parents: dict) -> dic
         return uncertain(
             "The local inference model and the cited reasoning disagree. Review the source wording."
         )
-    confidence = "low"
-    decisive = {c["id"] for c in checks if c["stance"] != "context"}
-    clusters = {available[k]["cluster_id"] for k in decisive}
-    primary = any(
-        available[k]["authority_tier"] == "official_or_government"
-        and available[k]["evidence_type"] != "search_snippet"
-        for k in decisive
-    )
-    if (len(clusters) >= 2 or primary) and verdict != "Insufficient Evidence" and basis == "direct":
-        if data.get("confidence") in ("medium", "high"):
-            confidence = "medium"
-
     return {
         "verdict": verdict,
-        "confidence": confidence,
+        "confidence": evidence_confidence(verdict, basis, checks, available, item),
         "explanation": explanation,
         "limitations": [s[:350] for s in limitations[:6]],
         "basis": basis,

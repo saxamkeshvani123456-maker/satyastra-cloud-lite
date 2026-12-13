@@ -9,17 +9,18 @@ import time
 import warnings
 from urllib.parse import urlsplit
 
+from courlan import extract_domain
 from claim_context import terms
 from evidence_context import ORIGINAL, canonical_url, original_context, recent, historical_context, is_time_sensitive
 
 WEIGHTS = {
-    "overlap": 0.38,
-    "semantic": 0.12,
-    "entity": 0.13,
-    "directness": 0.11,
+    "overlap": 0.32,
+    "semantic": 0.09,
+    "entity": 0.12,
+    "directness": 0.12,
     "temporal": 0.08,
-    "authority": 0.11,
-    "independence": 0.04,
+    "authority": 0.19,
+    "independence": 0.05,
     "completeness": 0.03,
 }
 FACT_CHECK = re.compile(r"fact[ -]?check|debunk|misinformation|rumou?r|फैक्ट चेक", re.I)
@@ -30,8 +31,9 @@ def shingles(text: str) -> set[tuple]:
     return set(zip(words, words[1:], words[2:], words[3:], words[4:]))
 
 
+@lru_cache(maxsize=256)
 def host(url: str) -> str:
-    return (urlsplit(url).hostname or "").removeprefix("www.")
+    return extract_domain(url) or (urlsplit(url).hostname or "").removeprefix("www.")
 
 
 def classify(row: dict) -> str:
@@ -71,7 +73,7 @@ class Registry:
         key = key or self.fingerprints.get(digest)
         body = row.get("_body") or row["snippet"]
         grams = shingles(body)
-        group = None
+        groups = set()
         original_related = False
         # Shared verbatim passages and cited release URLs suggest a common origin.
         origins = set(urls)
@@ -81,19 +83,23 @@ class Registry:
                     origins.add(canonical_url(link.rstrip(".,;")))
                 except ValueError:
                     continue
+        publisher = host(row["url"])
         for other, other_grams in self.shingles.items():
             shared = len(grams & other_grams)
             if shared >= 25 and shared / len(grams | other_grams) >= 0.88:
                 key = key or other
-            related = (
-                shared >= 15
-                or origins & self.origins[other]
-                or host(row["url"]) == host(self.rows[other]["url"])
+            copied = bool(origins & self.origins[other]) or (
+                shared >= 8 and shared / max(1, min(len(grams), len(other_grams))) >= 0.55
             )
-            if related:
-                group = group or self.rows[other]["cluster_id"]
-            if related and original_context(self.rows[other]):
+            if copied or publisher == host(self.rows[other]["url"]):
+                groups.add(self.rows[other]["cluster_id"])
+            if copied and original_context(self.rows[other]):
                 original_related = True
+        group = min(groups) if groups else None
+        if len(groups) > 1:
+            for source in self.rows.values():
+                if source["cluster_id"] in groups:
+                    source["cluster_id"] = group
         if not key:
             key = f"E{len(self.rows) + 1:03d}"
             self.shingles[key] = grams
@@ -109,6 +115,10 @@ class Registry:
         else:
             current = self.rows[key]
             current["copies"] = current.get("copies", 0) + 1
+            self.origins[key].update(origins)
+            if not original_context(current) and not original_related and row["authority_score"] > current["authority_score"]:
+                current.update(row, source_kind=classify(row))
+                self.shingles[key] = grams
             if (
                 current.get("source_role") != ORIGINAL
                 and not current.get("published_date")
